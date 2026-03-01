@@ -18,7 +18,11 @@
 - **现象**: pdftotext 对某些 PDF 字体解析不完整，中文出现空格/缺字（如"某 做某事"应为"某人做某事"）
 - **原因**: pdftotext 对嵌入字体的 CMap 支持有限
 - **当前应对**: 候选词条审核页面支持手动编辑
-- **未来方案**: 考虑接入 OCR（如 Tesseract）或 AI 辅助修正
+- **增强进展**: 已落地“多引擎抽取 + 更鲁棒解析 + 置信度 + 可选 OCR/AI”方案（见 `developDocs/pdfExtract/方案-PDF词条抽取增强-v2.md`）。当前推荐优先提升“基础抽取/解析”准确率；OCR 保持可选开关（对可复制文本 PDF 强制 OCR 可能降低质量）。
+
+### P2 — OCR 对可复制文本 PDF 可能降质（需谨慎开启）
+- **现象**: 对“本来有文本层”的 PDF 进行 `force_ocr`，在数量与质量上可能明显差于非 OCR（表格/对齐结构更难恢复、长句更易被切碎）
+- **当前策略**: OCR 不作为默认路径；仍保留给用户手动选择（或后续只对“问题页/问题段”按需启用）
 
 ### P2 — 无 CSV/手动导入
 - **现象**: 目前只能通过 PDF 导入词条
@@ -35,9 +39,11 @@
 | 确认导入 500 (db_error) | VocabItem.ExtraJSON 为空字符串，MySQL JSON 列拒绝 | 添加 BeforeCreate 钩子，空值自动填 `{}` |
 | 外网注册/登录 403 | CORS 只允许 localhost:3000 | 去掉 AllowOrigins，改为纯 AllowOriginFunc + EXTRA_ORIGINS 环境变量 |
 | PDF 解析质量差 | 旧解析器不处理编号格式、不识别 Unit 标题 | 重写解析器：正则去编号、自动识别 Unit 标题、CJK 边界分割 |
-| npm install OOM | 服务器 1.6GB 内存 + swappiness=0 | 调高 swappiness=60，限制 Node 内存，限制网络并发 |
+| 导入接口 500（OCR 耗时导致） | Next.js rewrites 代理存在约 30s 超时；OCR 常需 30-60s+ | 导入改为**后端异步处理**：`POST /api/imports` 立即返回 `import_id/status=processing`，前端审核页仅在 `processing` 时轮询 |
+| npm install / go build 容易 OOM | 服务器 1.6GB 内存 + swappiness=0 + 并发过高 | 调高 swappiness=60，限制 Node/Go 并发（见 `developDocs/启动命令&低内存build方案.md`） |
 | Next.js 外网不可访问 | dev server 默认绑定 localhost | package.json 添加 `-H 0.0.0.0` |
 | go build 不更新二进制 | 沙箱写入限制无法覆写已有文件 | 先 `rm -f bin/server` 再 build |
+| 样本 PDF（7/8）长句/跨行切分错误 | PDF 抽取文本存在“英文/中文跨行、中文列被拆成多列、mutool 输出包含兼容字”等 | 解析器增强：跨行续行合并、中文列多段合并、mutool 三段式允许空行、对中文做 NFKC 归一；并调整抽取器选择策略（大候选集时更偏向质量） |
 
 ## 测试账号
 

@@ -53,7 +53,17 @@ type ImportCandidate struct {
 	En        string    `gorm:"size:255;not null"`
 	Zh        string    `gorm:"size:1024;not null"`
 	RawLine   string    `gorm:"size:2048;not null"`
+	Page      int       `gorm:"not null;default:0"`
+	Confidence float64  `gorm:"not null;default:0"`
+	MetaJSON  string    `gorm:"type:json"`
 	CreatedAt time.Time `gorm:"autoCreateTime"`
+}
+
+func (c *ImportCandidate) BeforeCreate(tx *gorm.DB) error {
+	if c.MetaJSON == "" {
+		c.MetaJSON = "{}"
+	}
+	return nil
 }
 
 type PracticeSession struct {

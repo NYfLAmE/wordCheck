@@ -8,6 +8,28 @@ export class ApiError extends Error {
   }
 }
 
+function trimTrailingSlash(s: string): string {
+  return s.endsWith("/") ? s.slice(0, -1) : s;
+}
+
+// For long-running operations (notably OCR during PDF import), Next.js rewrites
+// may time out (~30s) when proxying to the backend. In those cases, prefer
+// calling the backend directly from the browser.
+function directBackendUrlForLongOps(): string | null {
+  const env =
+    process.env.NEXT_PUBLIC_BACKEND_URL ||
+    process.env.NEXT_PUBLIC_DIRECT_BACKEND_URL;
+  if (env) return trimTrailingSlash(env);
+
+  if (typeof window === "undefined") return null;
+  const { protocol, hostname, port } = window.location;
+  if (port === "3000") {
+    // Default backend port in this project (see deployment docs).
+    return `${protocol}//${hostname}:8080`;
+  }
+  return null;
+}
+
 const ERROR_ZH: Record<string, string> = {
   bad_request: "请求参数有误",
   username_invalid: "用户名长度需要在 3-64 个字符之间",
@@ -23,6 +45,8 @@ const ERROR_ZH: Record<string, string> = {
   file_required: "请选择文件",
   pdftotext_failed: "PDF 解析失败，请确保为可复制文本的 PDF",
   parse_failed: "文本解析失败",
+  ocr_not_available: "OCR 未安装或不可用（请联系管理员安装 ocrmypdf/tesseract）",
+  ocr_failed: "OCR 处理失败，请稍后重试或关闭 OCR",
   no_items: "没有有效的词条",
   direction_invalid: "方向参数无效",
   question_type_invalid: "题型参数无效",
@@ -123,22 +147,59 @@ export interface Candidate {
   en: string;
   zh: string;
   raw_line: string;
+  page?: number;
+  confidence?: number;
+  meta_json?: string;
 }
 
-export function createImport(vocabSetId: number, file: File) {
-  const form = new FormData();
-  form.append("vocab_set_id", String(vocabSetId));
-  form.append("file", file);
-  return request<{ import_id: number; candidates: number }>("/api/imports", {
-    method: "POST",
-    body: form,
-  });
+export interface ImportCandidatesResponse {
+  status?: string;
+  items: Candidate[];
+}
+
+export function createImport(
+  vocabSetId: number,
+  file: File,
+  opts?: { force_ocr?: boolean; auto_ocr?: boolean; ai_repair?: boolean }
+) {
+  const buildForm = () => {
+    const form = new FormData();
+    form.append("vocab_set_id", String(vocabSetId));
+    form.append("file", file);
+    if (opts?.force_ocr) form.append("force_ocr", "true");
+    if (opts?.auto_ocr) form.append("auto_ocr", "true");
+    if (opts?.ai_repair) form.append("ai_repair", "true");
+    return form;
+  };
+  const directBase = directBackendUrlForLongOps();
+  const directUrl = directBase ? `${directBase}/api/imports` : null;
+
+  const doRequest = (url: string) =>
+    request<{ import_id: number; candidates: number; status?: string }>(url, {
+      method: "POST",
+      body: buildForm(),
+    });
+
+  // Prefer direct backend for long ops, but fall back to same-origin proxy when:
+  // - network/proxy blocks non-standard port (e.g. 8080)
+  // - direct backend is unreachable
+  if (directUrl) {
+    return doRequest(directUrl).catch((err) => {
+      if (err instanceof ApiError && [502, 503, 504].includes(err.status)) {
+        return doRequest("/api/imports");
+      }
+      // "Failed to fetch" / CORS / blocked port
+      if (!(err instanceof ApiError)) {
+        return doRequest("/api/imports");
+      }
+      throw err;
+    });
+  }
+  return doRequest("/api/imports");
 }
 
 export function listImportCandidates(importId: number) {
-  return request<{ items: Candidate[] }>(
-    `/api/imports/${importId}/candidates`
-  );
+  return request<ImportCandidatesResponse>(`/api/imports/${importId}/candidates`);
 }
 
 export function confirmImport(

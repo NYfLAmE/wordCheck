@@ -1,31 +1,24 @@
 package httpserver
 
 import (
-	"bufio"
-	"encoding/json"
-	"errors"
+	"context"
 	"fmt"
-	"io"
+	"log"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
-	"unicode/utf8"
+	"time"
 
 	"wordRandomCheck/backend/internal/models"
+	"wordRandomCheck/backend/internal/pdfextract"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
 
-var (
-	reUnitHeader = regexp.MustCompile(`(?i)Unit\s*(\d+)`)
-	reLeadingNum = regexp.MustCompile(`^\d{1,3}[\.\)）]?\s+`)
-	reGap        = regexp.MustCompile(`[ \t]{2,}`)
-)
+var importWorkSem = make(chan struct{}, 1)
 
 func (s *Server) handleCreateImport(c *gin.Context) {
 	u, _ := currentUser(c)
@@ -72,37 +65,57 @@ func (s *Server) handleCreateImport(c *gin.Context) {
 	}
 
 	txtPath := filepath.Join(s.cfg.UploadDir, fmt.Sprintf("import_%d.txt", importRec.ID))
-	if err := runPDFToText(pdfPath, txtPath); err != nil {
-		_ = s.db.Model(&importRec).Update("status", "failed").Error
-		c.JSON(http.StatusBadRequest, gin.H{"error": "pdftotext_failed", "detail": err.Error()})
-		return
-	}
 
-	cands, err := parseCandidatesFromTextFile(txtPath)
-	if err != nil {
-		_ = s.db.Model(&importRec).Update("status", "failed").Error
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "parse_failed"})
-		return
-	}
+	forceOCR := parseBoolForm(c.PostForm("force_ocr"))
+	autoOCR := parseBoolForm(c.PostForm("auto_ocr"))
+	aiRepair := parseBoolForm(c.PostForm("ai_repair"))
 
-	for i := range cands {
-		cands[i].ImportID = importRec.ID
-	}
+	// Run extraction asynchronously so frontend proxy won't time out (OCR can take 30-60s+).
+	importID := importRec.ID
+	go func() {
+		importWorkSem <- struct{}{}
+		defer func() { <-importWorkSem }()
 
-	if len(cands) == 0 {
-		_ = s.db.Model(&importRec).Update("status", "ready").Error
-		c.JSON(http.StatusOK, gin.H{"import_id": importRec.ID, "candidates": 0})
-		return
-	}
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Hour) // conservative; OCR can be slow
+		defer cancel()
 
-	if err := s.db.Create(&cands).Error; err != nil {
-		_ = s.db.Model(&importRec).Update("status", "failed").Error
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "db_error"})
-		return
-	}
+		pipeRes, err := pdfextract.ExtractCandidates(ctx, pdfPath, txtPath, pdfextract.PipelineOptions{
+			ForceOCR: forceOCR,
+			AutoOCR:  autoOCR,
+			EnableAI: aiRepair,
+		})
+		if err != nil {
+			_ = s.db.Model(&models.Import{}).Where("id = ?", importID).Update("status", "failed").Error
+			code, detail := classifyImportExtractError(err)
+			log.Printf("import %d extract failed: code=%s detail=%s err=%v", importID, code, detail, err)
+			return
+		}
 
-	_ = s.db.Model(&importRec).Update("status", "ready").Error
-	c.JSON(http.StatusOK, gin.H{"import_id": importRec.ID, "candidates": len(cands)})
+		cands := make([]models.ImportCandidate, 0, len(pipeRes.Candidates))
+		for _, it := range pipeRes.Candidates {
+			cands = append(cands, models.ImportCandidate{
+				ImportID:    importID,
+				Unit:        it.Unit,
+				En:          it.En,
+				Zh:          it.Zh,
+				RawLine:     it.RawLine,
+				Page:        it.Page,
+				Confidence:  it.Confidence,
+				MetaJSON:    it.MetaJSON,
+			})
+		}
+
+		if len(cands) > 0 {
+			if err := s.db.Create(&cands).Error; err != nil {
+				_ = s.db.Model(&models.Import{}).Where("id = ?", importID).Update("status", "failed").Error
+				log.Printf("import %d candidates insert failed: %v", importID, err)
+				return
+			}
+		}
+		_ = s.db.Model(&models.Import{}).Where("id = ?", importID).Update("status", "ready").Error
+	}()
+
+	c.JSON(http.StatusOK, gin.H{"import_id": importRec.ID, "candidates": 0, "status": "processing"})
 }
 
 func (s *Server) handleListImportCandidates(c *gin.Context) {
@@ -124,14 +137,17 @@ func (s *Server) handleListImportCandidates(c *gin.Context) {
 	out := make([]gin.H, 0, len(items))
 	for _, it := range items {
 		out = append(out, gin.H{
-			"id":       it.ID,
-			"unit":     it.Unit,
-			"en":       it.En,
-			"zh":       it.Zh,
-			"raw_line": it.RawLine,
+			"id":         it.ID,
+			"unit":       it.Unit,
+			"en":         it.En,
+			"zh":         it.Zh,
+			"raw_line":   it.RawLine,
+			"page":       it.Page,
+			"confidence": it.Confidence,
+			"meta_json":  it.MetaJSON,
 		})
 	}
-	c.JSON(http.StatusOK, gin.H{"items": out})
+	c.JSON(http.StatusOK, gin.H{"status": imp.Status, "items": out})
 }
 
 type confirmImportReq struct {
@@ -196,141 +212,33 @@ func (s *Server) handleConfirmImport(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"ok": true, "inserted": len(items)})
 }
 
-func runPDFToText(pdfPath string, txtPath string) error {
-	cmd := exec.Command("pdftotext", "-layout", pdfPath, txtPath)
-	out, err := cmd.CombinedOutput()
+func parseBoolForm(v string) bool {
+	v = strings.TrimSpace(strings.ToLower(v))
+	if v == "" {
+		return false
+	}
+	if v == "1" || v == "true" || v == "yes" || v == "on" {
+		return true
+	}
+	b, err := strconv.ParseBool(v)
 	if err != nil {
-		return fmt.Errorf("pdftotext: %w: %s", err, strings.TrimSpace(string(out)))
+		return false
 	}
-	return nil
+	return b
 }
 
-func parseCandidatesFromTextFile(path string) ([]models.ImportCandidate, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
+func classifyImportExtractError(err error) (code string, detail string) {
+	msg := err.Error()
+	switch {
+	case strings.HasPrefix(msg, "ocr_not_available:"):
+		return "ocr_not_available", strings.TrimSpace(strings.TrimPrefix(msg, "ocr_not_available:"))
+	case strings.HasPrefix(msg, "ocrmypdf:"):
+		return "ocr_failed", msg
+	case strings.HasPrefix(msg, "pdftotext:"):
+		return "pdftotext_failed", msg
+	default:
+		// Best-effort fallback; keep detail for debugging.
+		return "parse_failed", msg
 	}
-	defer f.Close()
-
-	return parseCandidatesFromReader(f)
-}
-
-func parseCandidatesFromReader(r io.Reader) ([]models.ImportCandidate, error) {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
-
-	currentUnit := "Unit1"
-	var out []models.ImportCandidate
-	for sc.Scan() {
-		raw := strings.TrimSpace(sc.Text())
-		if raw == "" {
-			continue
-		}
-
-		if m := reUnitHeader.FindStringSubmatch(raw); m != nil {
-			currentUnit = "Unit" + m[1]
-			continue
-		}
-
-		if len([]rune(raw)) < 4 {
-			continue
-		}
-
-		en, zh, ok := parseLineToPair(raw)
-		if !ok {
-			continue
-		}
-
-		out = append(out, models.ImportCandidate{
-			Unit:    currentUnit,
-			En:      en,
-			Zh:      zh,
-			RawLine: raw,
-		})
-	}
-	if err := sc.Err(); err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func parseLineToPair(line string) (en string, zh string, ok bool) {
-	line = strings.TrimSpace(line)
-	if line == "" {
-		return "", "", false
-	}
-
-	stripped := reLeadingNum.ReplaceAllString(line, "")
-	if stripped == "" {
-		stripped = line
-	}
-
-	for _, delim := range []string{" - ", "—", "\t"} {
-		if idx := strings.Index(stripped, delim); idx > 0 {
-			en = strings.TrimSpace(stripped[:idx])
-			zh = strings.TrimSpace(stripped[idx+len(delim):])
-			if en != "" && zh != "" {
-				return en, zh, true
-			}
-		}
-	}
-
-	if en, zh, ok = splitByGapThenCJK(stripped); ok {
-		return en, zh, true
-	}
-
-	if idx := indexFirstCJK(stripped); idx > 0 {
-		en = strings.TrimSpace(stripped[:idx])
-		zh = strings.TrimSpace(stripped[idx:])
-		if en != "" && zh != "" {
-			return en, zh, true
-		}
-	}
-
-	return "", "", false
-}
-
-func splitByGapThenCJK(s string) (en, zh string, ok bool) {
-	locs := reGap.FindAllStringIndex(s, -1)
-	for _, loc := range locs {
-		after := s[loc[1]:]
-		if after == "" {
-			continue
-		}
-		firstRune, _ := utf8.DecodeRuneInString(after)
-		if isCJK(firstRune) {
-			en = strings.TrimSpace(s[:loc[0]])
-			zh = strings.TrimSpace(after)
-			if en != "" && zh != "" {
-				return en, zh, true
-			}
-		}
-	}
-	return "", "", false
-}
-
-func indexFirstCJK(s string) int {
-	for i, r := range s {
-		if isCJK(r) {
-			return i
-		}
-	}
-	return -1
-}
-
-func isCJK(r rune) bool {
-	return (r >= 0x4e00 && r <= 0x9fff) ||
-		(r >= 0x3400 && r <= 0x4dbf) ||
-		(r >= 0xf900 && r <= 0xfaff)
-}
-
-// for future: allow passing candidate edits without storing them in DB first.
-func mustJSON(v any) string {
-	b, _ := json.Marshal(v)
-	return string(b)
-}
-
-func isNotFound(err error) bool {
-	return errors.Is(err, gorm.ErrRecordNotFound)
 }
 

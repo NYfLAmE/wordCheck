@@ -16,6 +16,8 @@
 | [frontend.md](frontend.md) | 前端页面、路由、组件结构 | 改前端 UI 或添加页面时 |
 | [deployment.md](deployment.md) | 构建、运行、环境变量、服务器约束 | 部署/启停服务/排障时 |
 | [status.md](status.md) | 开发进度、已知问题、后续计划 | 了解当前进展或接手项目时 |
+| [pdfExtract/方案-PDF词条抽取增强-v2.md](pdfExtract/方案-PDF词条抽取增强-v2.md) | PDF 词条抽取增强方案（多引擎/多列/续行/置信度/OCR/AI） | PDF 解析不准、要提升鲁棒性时 |
+| [启动命令&低内存build方案.md](启动命令&低内存build方案.md) | 低内存服务器启动/重启/构建指南（swap、swappiness、单并发 build） | 服务器资源紧张、需要安全操作时 |
 
 ## 项目一句话描述
 

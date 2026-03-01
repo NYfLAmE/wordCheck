@@ -51,6 +51,9 @@
 | en | varchar(255) | NOT NULL | 解析出的英文 |
 | zh | varchar(1024) | NOT NULL | 解析出的中文 |
 | raw_line | varchar(2048) | NOT NULL | 原始文本行 |
+| page | int | NOT NULL, default 0 | 页码（0 表示未知/未记录） |
+| confidence | double | NOT NULL, default 0 | 解析置信度（0~1） |
+| meta_json | json | | 元信息（抽取器、原因、AI/OCR 标记等） |
 | created_at | datetime(3) | | |
 
 ### practice_sessions

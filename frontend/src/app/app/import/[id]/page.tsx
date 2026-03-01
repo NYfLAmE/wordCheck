@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import * as api from "@/lib/api";
@@ -10,6 +10,7 @@ interface Row {
   unit: string;
   en: string;
   zh: string;
+  confidence?: number;
 }
 
 export default function ImportReviewPage() {
@@ -21,25 +22,68 @@ export default function ImportReviewPage() {
 
   const [rows, setRows] = useState<Row[]>([]);
   const [loading, setLoading] = useState(true);
+  const [status, setStatus] = useState<string>("");
   const [confirming, setConfirming] = useState(false);
   const [error, setError] = useState("");
   const [batchUnit, setBatchUnit] = useState("");
+  const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   useEffect(() => {
-    api
-      .listImportCandidates(importId)
-      .then((r) =>
+    let stopped = false;
+    let didStartPolling = false;
+
+    const stopPolling = () => {
+      if (pollTimerRef.current) {
+        clearInterval(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+    };
+
+    async function fetchAndApply() {
+      try {
+        const r = await api.listImportCandidates(importId);
+        if (stopped) return;
+        const st = r.status || "";
+        setStatus(st);
         setRows(
           (r.items ?? []).map((c) => ({
             id: c.id,
             unit: c.unit,
             en: c.en,
             zh: c.zh,
+            confidence: c.confidence,
           }))
-        )
-      )
-      .catch(() => {})
-      .finally(() => setLoading(false));
+        );
+        return st;
+      } catch {
+        return null;
+      } finally {
+        if (!stopped) setLoading(false);
+      }
+    }
+
+    (async () => {
+      const st = await fetchAndApply();
+      if (stopped) return;
+      if (st !== "processing") {
+        stopPolling();
+        return;
+      }
+      // Only start polling when backend explicitly says we're processing.
+      didStartPolling = true;
+      pollTimerRef.current = setInterval(async () => {
+        const st2 = await fetchAndApply();
+        if (stopped) return;
+        if (st2 && st2 !== "processing") {
+          stopPolling();
+        }
+      }, 2000);
+    })();
+
+    return () => {
+      stopped = true;
+      if (didStartPolling) stopPolling();
+    };
   }, [importId]);
 
   function updateRow(idx: number, field: keyof Row, value: string) {
@@ -101,6 +145,12 @@ export default function ImportReviewPage() {
       <h1 className="text-xl font-bold mb-1">审核候选词条</h1>
       <p className="text-sm text-gray-500 mb-4">
         共 {rows.length} 条候选词条，请审核编辑后确认导入
+        {status === "processing" && (
+          <span className="ml-2 text-indigo-600">（解析中…）</span>
+        )}
+        {status === "failed" && (
+          <span className="ml-2 text-red-600">（解析失败）</span>
+        )}
       </p>
 
       {/* Batch unit */}
@@ -131,7 +181,9 @@ export default function ImportReviewPage() {
       )}
 
       {rows.length === 0 ? (
-        <p className="text-gray-400 text-center py-12">没有解析到候选词条</p>
+        <p className="text-gray-400 text-center py-12">
+          {status === "processing" ? "解析中，请稍候…" : "没有解析到候选词条"}
+        </p>
       ) : (
         <>
           <div className="bg-white shadow-sm rounded-xl overflow-x-auto mb-4">
@@ -150,7 +202,19 @@ export default function ImportReviewPage() {
               <tbody>
                 {rows.map((r, i) => (
                   <tr key={r.id} className="border-t">
-                    <td className="px-3 py-2 text-gray-400">{i + 1}</td>
+                    <td className="px-3 py-2 text-gray-400 whitespace-nowrap">
+                      {i + 1}
+                      {typeof r.confidence === "number" && (
+                        <span
+                          className={`ml-2 text-[11px] ${
+                            r.confidence < 0.85 ? "text-red-500" : "text-gray-400"
+                          }`}
+                          title="解析置信度（越低越可能需要人工修正/OCR/AI）"
+                        >
+                          {(r.confidence * 100).toFixed(0)}%
+                        </span>
+                      )}
+                    </td>
                     <td className="px-3 py-2">
                       <input
                         value={r.unit}

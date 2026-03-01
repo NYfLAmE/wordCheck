@@ -62,9 +62,38 @@
 
 **POST /api/imports** (multipart/form-data)
 ```
-字段: vocab_set_id (uint), file (PDF文件)
-Response 200: {"import_id": 3, "candidates": 91}
+字段:
+- vocab_set_id (uint, required)
+- file (PDF文件, required)
+- force_ocr (bool, optional): 强制走 OCR（需要服务器安装 ocrmypdf）
+- auto_ocr (bool, optional): 当文本抽取质量较差时自动回退至 OCR
+- ai_repair (bool, optional): 对低置信条目调用外部 AI 进行修复（需管理员配置 API Key）
+Response 200: {"import_id": 3, "status": "processing", "candidates": 0}
 ```
+
+**GET /api/imports/:id/candidates**
+```json
+// Response 200
+{
+  "status": "processing | ready | failed",
+  "items": [
+    {
+      "id": 1,
+      "unit": "Unit1",
+      "en": "be back",
+      "zh": "回来",
+      "raw_line": "原始抽取文本行（便于排障/人工核对）",
+      "page": 0,
+      "confidence": 1,
+      "meta_json": "{\"extractor\":\"pdftotext_layout\",\"page\":0,\"reasons\":[\"split_by_gap\"]}"
+    }
+  ]
+}
+```
+
+说明：
+- `POST /api/imports` 为避免长耗时（如 OCR）导致前端代理超时，采用**异步解析**：接口会尽快返回 `import_id/status=processing`。
+- 前端应在审核页通过 `GET /api/imports/:id/candidates` 轮询：当 `status` 从 `processing` 变为 `ready` 后再展示候选词条。
 
 **POST /api/imports/:id/confirm**
 ```json
@@ -131,6 +160,8 @@ Response 200: {"import_id": 3, "candidates": 91}
 | not_found | 资源不存在 |
 | vocab_set_not_found | 词库集合不存在 |
 | pdftotext_failed | PDF 解析失败 |
+| ocr_not_available | OCR 未安装或不可用 |
+| ocr_failed | OCR 处理失败 |
 | no_items | 没有有效词条 |
 | no_vocab_in_range | 所选范围内没有词条 |
 | db_error | 数据库错误 |
