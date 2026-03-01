@@ -1,0 +1,47 @@
+services:
+  mysql:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpass
+      MYSQL_DATABASE: word_random_check
+      MYSQL_USER: wrc
+      MYSQL_PASSWORD: wrcpass
+    volumes:
+      - mysql_data:/var/lib/mysql
+    ports:
+      - "3306:3306"
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  backend:
+    build: ./backend
+    environment:
+      APP_ADDR: ":8080"
+      DB_DSN: "wrc:wrcpass@tcp(mysql:3306)/word_random_check?charset=utf8mb4&parseTime=True&loc=Local"
+      JWT_SECRET: "change-me-in-production"
+      FRONTEND_ORIGIN: "http://localhost:3000"
+      UPLOAD_DIR: "/data/uploads"
+    ports:
+      - "8080:8080"
+    volumes:
+      - upload_data:/data/uploads
+    depends_on:
+      mysql:
+        condition: service_healthy
+
+  frontend:
+    build: ./frontend
+    environment:
+      BACKEND_URL: "http://backend:8080"
+    ports:
+      - "3000:3000"
+    depends_on:
+      - backend
+
+volumes:
+  mysql_data:
+  upload_data:
